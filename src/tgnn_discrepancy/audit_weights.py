@@ -1,12 +1,12 @@
 """
-Audit confidence weight distributions (c = confidence_posterior * confidence_flowering)
-and evaluate TGNN performance with unweighted BCE vs confidence-weighted loss objectives.
+Audit confidence weight distributions and evaluate TGNN performance with
+unweighted BCE vs confidence-weighted loss objectives.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -15,20 +15,30 @@ import torch.nn.functional as F
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from pp_tgnn.model import TGNNLite
-from pp_tgnn.train import encode_events, negative_sample
+from pp_tgnn.train import negative_sample
+
+from .config import AuditConfig, encode_bipartite_events
 
 log = logging.getLogger("tgnn_discrepancy.weights")
 
 
-def analyze_weight_distribution(events_df: pd.DataFrame) -> Dict[str, Any]:
-    """Computes distribution statistics, skewness, and correlation for edge weight c."""
-    c = events_df["c"]
-    no_int = events_df["NO_INT"]
-    c_post = events_df["confidence_posterior"]
-    c_flw = events_df["confidence_flowering"]
+def analyze_weight_distribution(
+    events_df: pd.DataFrame, cfg: AuditConfig = AuditConfig()
+) -> Dict[str, Any]:
+    """Computes distribution statistics, skewness, and correlation for edge weight `cfg.weight_col`."""
+    c = events_df[cfg.weight_col]
 
-    corr_c_noint = float(c.corr(no_int))
-    corr_cpost_noint = float(c_post.corr(no_int))
+    has_raw = cfg.raw_count_col in events_df.columns
+    has_post = cfg.posterior_conf_col in events_df.columns
+    has_ctx = cfg.context_conf_col in events_df.columns
+    has_imp = cfg.imputed_flag_col in events_df.columns
+
+    corr_c_noint = float(c.corr(events_df[cfg.raw_count_col])) if has_raw else None
+    corr_cpost_noint = (
+        float(events_df[cfg.posterior_conf_col].corr(events_df[cfg.raw_count_col]))
+        if (has_post and has_raw)
+        else None
+    )
 
     return {
         "n_events": len(events_df),
@@ -43,10 +53,10 @@ def analyze_weight_distribution(events_df: pd.DataFrame) -> Dict[str, Any]:
             "fraction_below_0_05": float((c < 0.05).mean()),
             "fraction_above_0_5": float((c > 0.5).mean()),
         },
-        "confidence_posterior_median": float(c_post.median()),
-        "confidence_flowering_median": float(c_flw.median()),
-        "imputed_flowering_count": int(events_df["is_imputed_flowering"].sum()),
-        "imputed_flowering_fraction": float(events_df["is_imputed_flowering"].mean()),
+        "confidence_posterior_median": float(events_df[cfg.posterior_conf_col].median()) if has_post else None,
+        "confidence_flowering_median": float(events_df[cfg.context_conf_col].median()) if has_ctx else None,
+        "imputed_flowering_count": int(events_df[cfg.imputed_flag_col].sum()) if has_imp else 0,
+        "imputed_flowering_fraction": float(events_df[cfg.imputed_flag_col].mean()) if has_imp else 0.0,
         "pearson_corr_c_vs_raw_visits": corr_c_noint,
         "pearson_corr_c_post_vs_raw_visits": corr_cpost_noint,
     }
@@ -57,8 +67,8 @@ def train_and_eval_model(
     val_enc: pd.DataFrame,
     test_enc: pd.DataFrame,
     n_nodes: int,
-    n_plants: int,
-    n_polls: int,
+    n_src: int,
+    n_dst: int,
     device: torch.device,
     use_weighted_loss: bool = False,
     epochs: int = 3,
@@ -67,7 +77,6 @@ def train_and_eval_model(
     seed: int = 42,
 ) -> Tuple[float, float, float]:
     """Trains a TGNNLite instance with either unweighted BCE or confidence-weighted loss,
-
     and returns (test_ap, test_auc, test_loss).
     """
     torch.manual_seed(seed)
@@ -76,7 +85,7 @@ def train_and_eval_model(
     model = TGNNLite(n_nodes, mem_dim=64, time_dim=16).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    for epoch in range(epochs):
+    for _ in range(epochs):
         model.train()
         for start in range(0, len(train_enc), batch_size):
             b = train_enc.iloc[start : start + batch_size]
@@ -85,13 +94,12 @@ def train_and_eval_model(
             t = torch.tensor(b["tau"].values, dtype=torch.float, device=device)
             c = torch.tensor(b["c"].values, dtype=torch.float, device=device)
 
-            neg_v = negative_sample(u, n_plants, n_polls, device)
+            neg_v = negative_sample(u, n_src, n_dst, device)
 
             pos_scores = model.score(u, v, t)
             neg_scores = model.score(u, neg_v, t)
 
             if use_weighted_loss:
-                # Confidence-weighted positive loss
                 pos_loss = F.binary_cross_entropy_with_logits(
                     pos_scores, torch.ones_like(pos_scores), weight=c
                 )
@@ -134,7 +142,7 @@ def train_and_eval_model(
             t = torch.tensor(b["tau"].values, dtype=torch.float, device=device)
             c = torch.tensor(b["c"].values, dtype=torch.float, device=device)
 
-            neg_v = negative_sample(u, n_plants, n_polls, device)
+            neg_v = negative_sample(u, n_src, n_dst, device)
             pos_scores = model.score(u, v, t)
             neg_scores = model.score(u, neg_v, t)
 
@@ -158,28 +166,29 @@ def evaluate_weighted_vs_unweighted_training(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
     test_df: pd.DataFrame,
-    plant2idx: Dict[str, int],
-    poll2idx: Dict[str, int],
+    src2idx: Dict[Any, int],
+    dst2idx: Dict[Any, int],
     device: torch.device,
     epochs: int = 3,
     batch_size: int = 200,
+    cfg: AuditConfig = AuditConfig(),
 ) -> Dict[str, Any]:
     """Compares TGNN metrics between unweighted and confidence-weighted training objectives."""
-    n_plants = len(plant2idx)
-    n_polls = len(poll2idx)
-    n_nodes = n_plants + n_polls
+    n_src = len(src2idx)
+    n_dst = len(dst2idx)
+    n_nodes = n_src + n_dst
 
-    train_enc = encode_events(train_df, plant2idx, poll2idx)
-    val_enc = encode_events(val_df, plant2idx, poll2idx)
-    test_enc = encode_events(test_df, plant2idx, poll2idx).sort_values("tau").reset_index(drop=True)
+    train_enc = encode_bipartite_events(train_df, src2idx, dst2idx, cfg)
+    val_enc = encode_bipartite_events(val_df, src2idx, dst2idx, cfg)
+    test_enc = encode_bipartite_events(test_df, src2idx, dst2idx, cfg).sort_values("tau").reset_index(drop=True)
 
     unw_ap, unw_auc, unw_loss = train_and_eval_model(
-        train_enc, val_enc, test_enc, n_nodes, n_plants, n_polls, device,
+        train_enc, val_enc, test_enc, n_nodes, n_src, n_dst, device,
         use_weighted_loss=False, epochs=epochs, batch_size=batch_size
     )
 
     wgt_ap, wgt_auc, wgt_loss = train_and_eval_model(
-        train_enc, val_enc, test_enc, n_nodes, n_plants, n_polls, device,
+        train_enc, val_enc, test_enc, n_nodes, n_src, n_dst, device,
         use_weighted_loss=True, epochs=epochs, batch_size=batch_size
     )
 

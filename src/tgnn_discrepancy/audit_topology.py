@@ -6,15 +6,16 @@ and recurrent vs novel link prediction performance.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Tuple
 
-import numpy as np
 import pandas as pd
 import torch
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from pp_tgnn.model import TGNNLite
-from pp_tgnn.train import encode_events, negative_sample
+from pp_tgnn.train import negative_sample
+
+from .config import AuditConfig, encode_bipartite_events
 
 log = logging.getLogger("tgnn_discrepancy.topology")
 
@@ -23,36 +24,37 @@ def analyze_node_and_edge_turnover(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
     test_df: pd.DataFrame,
+    cfg: AuditConfig = AuditConfig(),
 ) -> Dict[str, Any]:
-    """Analyzes species and interaction pair overlap and inductive drift across splits."""
-    train_plants = set(train_df["plant_id"].unique())
-    train_polls = set(train_df["pollinator_id"].unique())
-    train_pairs = set(zip(train_df["plant_id"], train_df["pollinator_id"]))
+    """Analyzes bipartite node and pair overlap and inductive drift across splits."""
+    scol = cfg.src_col
+    dcol = cfg.dst_col
 
-    val_plants = set(val_df["plant_id"].unique())
-    val_polls = set(val_df["pollinator_id"].unique())
-    val_pairs = set(zip(val_df["plant_id"], val_df["pollinator_id"]))
+    train_src = set(train_df[scol].unique())
+    train_dst = set(train_df[dcol].unique())
+    train_pairs = set(zip(train_df[scol], train_df[dcol]))
 
-    test_plants = set(test_df["plant_id"].unique())
-    test_polls = set(test_df["pollinator_id"].unique())
-    test_pairs = set(zip(test_df["plant_id"], test_df["pollinator_id"]))
+    val_src = set(val_df[scol].unique())
+    val_dst = set(val_df[dcol].unique())
 
-    unseen_plants_val = val_plants - train_plants
-    unseen_polls_val = val_polls - train_polls
+    test_src = set(test_df[scol].unique())
+    test_dst = set(test_df[dcol].unique())
 
-    unseen_plants_test = test_plants - train_plants
-    unseen_polls_test = test_polls - train_polls
+    unseen_src_val = val_src - train_src
+    unseen_dst_val = val_dst - train_dst
 
-    # Categorize test events
-    test_records = list(zip(test_df["plant_id"], test_df["pollinator_id"]))
+    unseen_src_test = test_src - train_src
+    unseen_dst_test = test_dst - train_dst
+
+    test_records = list(zip(test_df[scol], test_df[dcol]))
     recurrent_count = 0
     semi_novel_count = 0
     inductive_count = 0
 
-    for p, q in test_records:
-        if (p, q) in train_pairs:
+    for u_id, v_id in test_records:
+        if (u_id, v_id) in train_pairs:
             recurrent_count += 1
-        elif p in train_plants and q in train_polls:
+        elif u_id in train_src and v_id in train_dst:
             semi_novel_count += 1
         else:
             inductive_count += 1
@@ -62,27 +64,33 @@ def analyze_node_and_edge_turnover(
     return {
         "train": {
             "n_events": len(train_df),
-            "n_plants": len(train_plants),
-            "n_polls": len(train_polls),
+            "n_plants": len(train_src),
+            "n_polls": len(train_dst),
+            "n_src": len(train_src),
+            "n_dst": len(train_dst),
             "n_pairs": len(train_pairs),
         },
         "val": {
             "n_events": len(val_df),
-            "n_plants": len(val_plants),
-            "n_polls": len(val_polls),
-            "unseen_plants": len(unseen_plants_val),
-            "unseen_plants_pct": len(unseen_plants_val) / max(len(val_plants), 1) * 100.0,
-            "unseen_polls": len(unseen_polls_val),
-            "unseen_polls_pct": len(unseen_polls_val) / max(len(val_polls), 1) * 100.0,
+            "n_plants": len(val_src),
+            "n_polls": len(val_dst),
+            "n_src": len(val_src),
+            "n_dst": len(val_dst),
+            "unseen_plants": len(unseen_src_val),
+            "unseen_plants_pct": len(unseen_src_val) / max(len(val_src), 1) * 100.0,
+            "unseen_polls": len(unseen_dst_val),
+            "unseen_polls_pct": len(unseen_dst_val) / max(len(val_dst), 1) * 100.0,
         },
         "test": {
             "n_events": n_test,
-            "n_plants": len(test_plants),
-            "n_polls": len(test_polls),
-            "unseen_plants": len(unseen_plants_test),
-            "unseen_plants_pct": len(unseen_plants_test) / max(len(test_plants), 1) * 100.0,
-            "unseen_polls": len(unseen_polls_test),
-            "unseen_polls_pct": len(unseen_polls_test) / max(len(test_polls), 1) * 100.0,
+            "n_plants": len(test_src),
+            "n_polls": len(test_dst),
+            "n_src": len(test_src),
+            "n_dst": len(test_dst),
+            "unseen_plants": len(unseen_src_test),
+            "unseen_plants_pct": len(unseen_src_test) / max(len(test_src), 1) * 100.0,
+            "unseen_polls": len(unseen_dst_test),
+            "unseen_polls_pct": len(unseen_dst_test) / max(len(test_dst), 1) * 100.0,
             "recurrent_events": recurrent_count,
             "recurrent_events_pct": (recurrent_count / max(n_test, 1)) * 100.0,
             "semi_novel_events": semi_novel_count,
@@ -98,22 +106,25 @@ def evaluate_topological_stratification(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
     test_df: pd.DataFrame,
-    plant2idx: Dict[str, int],
-    poll2idx: Dict[str, int],
+    src2idx: Dict[Any, int],
+    dst2idx: Dict[Any, int],
     device: torch.device,
     batch_size: int = 200,
+    cfg: AuditConfig = AuditConfig(),
 ) -> Dict[str, Any]:
     """Evaluates TGNN link prediction accuracy separately on recurrent, semi-novel, and inductive edges."""
-    n_plants = len(plant2idx)
-    n_polls = len(poll2idx)
+    n_src = len(src2idx)
+    n_dst = len(dst2idx)
+    scol = cfg.src_col
+    dcol = cfg.dst_col
 
-    train_plants = set(train_df["plant_id"].unique())
-    train_polls = set(train_df["pollinator_id"].unique())
-    train_pairs = set(zip(train_df["plant_id"], train_df["pollinator_id"]))
+    train_src = set(train_df[scol].unique())
+    train_dst = set(train_df[dcol].unique())
+    train_pairs = set(zip(train_df[scol], train_df[dcol]))
 
-    train_enc = encode_events(train_df, plant2idx, poll2idx)
-    val_enc = encode_events(val_df, plant2idx, poll2idx)
-    test_enc = encode_events(test_df, plant2idx, poll2idx).sort_values("tau").reset_index(drop=True)
+    train_enc = encode_bipartite_events(train_df, src2idx, dst2idx, cfg)
+    val_enc = encode_bipartite_events(val_df, src2idx, dst2idx, cfg)
+    test_enc = encode_bipartite_events(test_df, src2idx, dst2idx, cfg).sort_values("tau").reset_index(drop=True)
 
     # Replay memory
     model.reset_memory()
@@ -139,18 +150,18 @@ def evaluate_topological_stratification(
             t = torch.tensor(b["tau"].values, dtype=torch.float, device=device)
             c = torch.tensor(b["c"].values, dtype=torch.float, device=device)
 
-            pairs = list(zip(b["plant_id"], b["pollinator_id"]))
+            pairs = list(zip(b[scol], b[dcol]))
 
-            neg_v = negative_sample(u, n_plants, n_polls, device)
+            neg_v = negative_sample(u, n_src, n_dst, device)
             pos_s = torch.sigmoid(model.score(u, v, t)).cpu().numpy()
             neg_s = torch.sigmoid(model.score(u, neg_v, t)).cpu().numpy()
 
             for i in range(len(u)):
-                p_id, q_id = pairs[i]
-                if (p_id, q_id) in train_pairs:
+                u_id, v_id = pairs[i]
+                if (u_id, v_id) in train_pairs:
                     rec_scores.extend([pos_s[i], neg_s[i]])
                     rec_labels.extend([1.0, 0.0])
-                elif p_id in train_plants and q_id in train_polls:
+                elif u_id in train_src and v_id in train_dst:
                     semi_scores.extend([pos_s[i], neg_s[i]])
                     semi_labels.extend([1.0, 0.0])
                 else:

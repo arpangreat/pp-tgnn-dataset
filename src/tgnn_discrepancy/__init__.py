@@ -1,7 +1,16 @@
 """
-tgnn_discrepancy: Research Toolkit for Auditing and Correcting Preprocessed Event-Streams for Temporal Graph Neural Networks.
+tgnn_discrepancy: Dataset-Agnostic Audit & Remediation Toolkit for Preprocessed
+Temporal Graph Event Streams.
 """
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+from .config import AuditConfig, build_bipartite_vocab, encode_bipartite_events
+
+__version__ = "0.2.0"
+
+__all__ = [
+    "AuditConfig",
+    "build_bipartite_vocab",
+    "encode_bipartite_events",
+]

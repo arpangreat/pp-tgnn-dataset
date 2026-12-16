@@ -8,17 +8,29 @@ import pandas as pd
 import pytest
 import torch
 
-from tgnn_discrepancy.audit_temporal import measure_temporal_degeneracy
+from pp_tgnn.config import PipelineConfig
+from pp_tgnn.model import TGNNLite
+from tgnn_discrepancy.audit_temporal import (
+    detect_hiatus_boundary,
+    evaluate_hiatus_impact,
+    evaluate_intraday_permutation_sensitivity,
+    measure_temporal_degeneracy,
+)
 from tgnn_discrepancy.audit_splits import (
     detect_split_boundary_leakage,
     generate_leakage_free_splits,
 )
-from tgnn_discrepancy.audit_topology import analyze_node_and_edge_turnover
+from tgnn_discrepancy.audit_topology import (
+    analyze_node_and_edge_turnover,
+    evaluate_topological_stratification,
+)
 from tgnn_discrepancy.audit_negatives import (
     build_meadow_seasonal_pollinator_pool,
+    compare_negative_sampling_tiers,
     materialize_grounded_structural_negatives,
 )
 from tgnn_discrepancy.audit_weights import analyze_weight_distribution
+from tgnn_discrepancy.config import AuditConfig, build_bipartite_vocab
 
 
 @pytest.fixture
@@ -132,3 +144,128 @@ def test_analyze_weight_distribution(synthetic_events):
     assert res["n_events"] == 6
     assert 0.0 <= res["c_summary"]["median"] <= 1.0
     assert res["imputed_flowering_count"] == 1
+
+
+def test_audit_config_from_pipeline_config():
+    pcfg = PipelineConfig(
+        plant_col="HOST_SP",
+        poll_col="PARASITE_SP",
+        plot_col="SITE_ID",
+        year_col="SEASON",
+        watch_col="SURVEY_NO",
+        no_int_col="OBS_COUNT",
+    )
+    acfg = AuditConfig.from_pipeline_config(pcfg, src_col="host_id", dst_col="parasite_id")
+    assert acfg.site_col == "SITE_ID"
+    assert acfg.period_col == "SEASON"
+    assert acfg.session_col == "SURVEY_NO"
+    assert acfg.raw_src_col == "HOST_SP"
+    assert acfg.raw_count_col == "OBS_COUNT"
+    assert acfg.src_col == "host_id"
+    assert acfg.dst_col == "parasite_id"
+
+
+def test_dataset_agnostic_host_parasite_end_to_end():
+    """Verify every audit + split + hiatus + negative-grounding step works on a
+    non-flower host-parasite schema without `YEAR`, `date`, or `NO_INT` columns."""
+    cfg = AuditConfig(
+        time_col="t_day",
+        date_col="obs_date",  # intentionally absent -> tests graceful fallback to time_col
+        src_col="host_id",
+        dst_col="parasite_id",
+        weight_col="edge_w",
+        site_col="SITE",
+        period_col="SEASON",
+        session_col="ROUND",
+        raw_src_col="HOST_CODE",
+        region_col="REGION",
+        region_prefix_len=None,
+        hiatus_min_gap_days=200.0,
+    )
+
+    # Create host-parasite events spanning two early seasons + a 400-day hiatus in test
+    events = pd.DataFrame({
+        "t_day":    [0, 0, 1, 2, 2, 10, 10, 15, 20, 450, 450, 455],
+        "host_id":  ["H1", "H2", "H1", "H2", "H3", "H1", "H2", "H3", "H1", "H4", "H2", "H1"],
+        "parasite_id": ["P1", "P2", "P1", "P3", "P2", "P1", "P2", "P4", "P1", "P5", "P2", "P6"],
+        "edge_w":   [0.2, 0.5, 0.3, 0.4, 0.6, 0.7, 0.1, 0.8, 0.9, 0.5, 0.4, 0.3],
+        "SITE":     ["S1", "S1", "S1", "S2", "S2", "S1", "S2", "S2", "S1", "S1", "S2", "S1"],
+        "REGION":   ["NORTH", "NORTH", "NORTH", "SOUTH", "SOUTH", "NORTH", "SOUTH", "SOUTH", "NORTH", "NORTH", "SOUTH", "NORTH"],
+        "SEASON":   [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4],
+        "ROUND":    [1, 1, 2, 1, 1, 1, 2, 2, 3, 1, 1, 2],
+    })
+
+    # 1. Temporal degeneracy & hiatus auto-detection
+    deg = measure_temporal_degeneracy(events, cfg=cfg)
+    assert deg["n_events"] == 12
+    assert deg["inter_arrival_days_quantiles"]["max"] == 430.0
+
+    # 2. Leakage-free splitting without date column
+    train_df, val_df, test_df, split_info = generate_leakage_free_splits(
+        events, train_frac=0.5, val_frac=0.17, cfg=cfg
+    )
+    assert train_df["t_day"].max() < val_df["t_day"].min()
+    assert val_df["t_day"].max() < test_df["t_day"].min()
+    leakage = detect_split_boundary_leakage(train_df, val_df, test_df, cfg=cfg)
+    assert leakage["has_leakage"] is False
+
+    # 3. Auto-detect hiatus inside test_df (20 -> 450 = 430-day gap)
+    h_info = detect_hiatus_boundary(test_df, cfg=cfg)
+    assert h_info["hiatus_detected"] is True
+    assert h_info["gap_days"] == 430.0
+    assert h_info["cutoff_tau"] == 20.0
+
+    # 4. Topology & weights (missing optional raw_count_col handled cleanly)
+    turnover = analyze_node_and_edge_turnover(train_df, val_df, test_df, cfg=cfg)
+    assert turnover["test"]["inductive_events"] > 0
+    w_res = analyze_weight_distribution(events, cfg=cfg)
+    assert w_res["pearson_corr_c_vs_raw_visits"] is None
+
+    # 5. Grounded structural negatives using REGION column directly
+    host_survey = pd.DataFrame({
+        "SITE": ["S1", "S2"],
+        "REGION": ["NORTH", "SOUTH"],
+        "SEASON": [1, 2],
+        "ROUND": [1, 2],
+        "HOST_CODE": ["H1", "H3"],
+    })
+    empty_sessions = pd.DataFrame({
+        "SITE": ["S1"],
+        "REGION": ["NORTH"],
+        "SEASON": [1],
+        "ROUND": [1],
+        "t_day": [0],
+    })
+    grounded = materialize_grounded_structural_negatives(
+        empty_sessions, host_survey, events, max_samples_per_session=2, seed=0, cfg=cfg
+    )
+    assert len(grounded) > 0
+    assert "host_id" in grounded.columns and "parasite_id" in grounded.columns
+
+    # 6. Model-based audits (permutation, hiatus, topology, 3-tier negatives)
+    src2idx, dst2idx, n_src, n_dst = build_bipartite_vocab(events, cfg=cfg)
+    model = TGNNLite(n_src + n_dst, mem_dim=16, time_dim=8)
+    device = torch.device("cpu")
+
+    perm = evaluate_intraday_permutation_sensitivity(
+        model, train_df, val_df, test_df, src2idx, dst2idx, device, seeds=[1, 2], cfg=cfg
+    )
+    assert "ap_spread" in perm
+
+    hiatus_eval = evaluate_hiatus_impact(
+        model, train_df, val_df, test_df, src2idx, dst2idx, device, cfg=cfg
+    )
+    assert hiatus_eval["hiatus_detection_mode"] == "auto_tau_gap"
+    assert hiatus_eval["hiatus_detected"] is True
+    assert hiatus_eval["hiatus_duration_days"] == 430
+
+    topo_eval = evaluate_topological_stratification(
+        model, train_df, val_df, test_df, src2idx, dst2idx, device, cfg=cfg
+    )
+    assert topo_eval["inductive_edges"]["n_pairs"] > 0
+
+    neg_eval = compare_negative_sampling_tiers(
+        model, train_df, val_df, test_df, host_survey, empty_sessions,
+        src2idx, dst2idx, device, cfg=cfg
+    )
+    assert "tier2_seasonal_meadow_active" in neg_eval
